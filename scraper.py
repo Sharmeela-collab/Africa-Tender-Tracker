@@ -1,582 +1,207 @@
-"""
-Diagnostic Transport Tender Tracker
-Africa + South Asia + Multilaterals
-Prints raw counts and detailed match/skip logs for total transparency.
-"""
-
-from __future__ import annotations
-
-import asyncio
-import json
-import os
-import re
+"""Africa + South Asia + multilateral tender tracker. Public listings only."""
+import asyncio, csv, hashlib, json, os, re
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Dict, List
-
+from urllib.parse import urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
+from dateutil.parser import parse
 import pandas as pd
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-SHEET_NAME = "Tender Tracker"
-WORKSHEET_NAME = "Africa"
-
-OUTPUT_DIR = Path("./output")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-HEADERS = [
-    "Date Found",
-    "Country / Region",
-    "Organisation / Portal",
-    "Tender ID",
-    "Tender Title",
-    "Tender Category",
-    "Summary of Tender",      # Column G
-    "Pre-bid Meeting Date",  # Column H
-    "Bid Submission Date",   # Column I
-    "Portal Link",           # Column J
+OUT = Path('output')
+TODAY = datetime.now(ZoneInfo('Asia/Kolkata')).date()
+HEADERS = ['Date Found','Country / Region','Organisation / Portal','Tender ID','Tender Title','Tender Category','Summary of Tender','Pre-bid Meeting Date','Bid Submission Date','Portal Link']
+EXTRA = ['Internal Key','Decision','Matched Keywords','Deadline Status','Source Page']
+SOURCES = [
+ ('African Union Commission','Pan-Africa','https://au.int/en/bids'),
+ ('TradeMark Africa','East & Horn of Africa','https://trademarkafrica.com/procurement/'),
+ ('Kenya Urban Roads Authority (KURA)','Kenya','https://kura.go.ke/cat_doc/tender-notice/'),
+ ('Kenya National Highways Authority (KeNHA)','Kenya','https://kenha.co.ke/tenders/'),
+ ('African Development Bank (AfDB)','Multilateral / Africa','https://www.afdb.org/en/projects-and-operations/procurement'),
+ ('UNGM','International','https://www.ungm.org/Public/Notice'),
+ ('Asian Development Bank (ADB)','Asia-Pacific','https://www.adb.org/projects/tenders'),
+ ('GIZ International Services','Global','https://ausschreibungen.giz.de/buyer/ausschreibungen.html'),
+ ('Mauritius e-Procurement','Mauritius','https://eproc.publicprocurement.govmu.org'),
+ ('Nepal PPMO','Nepal','https://bolpatra.gov.np/egp/'),
+ ('Bhutan e-GP','Bhutan','https://www.egp.gov.bt'),
+ ('Sri Lanka PROMISE','Sri Lanka','https://promise.lk'),
+ ('ADB Consulting Services','Asia-Pacific','https://www.adb.org/projects/consulting-services'),
+ ('World Bank','International','https://projects.worldbank.org/en/projects-operations/opportunities'),
 ]
+TRANSPORT = r'roads?|highways?|expressways?|pavements?|bridges?|flyovers?|viaducts?|interchanges?|tunnels?|transit|brt|buses?|bus|transport(?:ation)?|mobility|rail(?:ways?)?|metro|trains?|locomotives?|ports?|harbou?rs?|maritime|jett(?:y|ies)|airports?|runways?|aviation|traffic|logistics|freight|corridors?|parking|electric vehicles?|e-bus(?:es)?|charging infrastructure|transport routier|mobilité|routes?|ferroviaire|verkehr|mobilität'
+CONSULT = r'consult(?:ancy|ants?|ing)|advis(?:ory|ers?|ors?)|feasibility|technical assistance|capacity building|institutional|ppp|public.private partnership|dpr|detailed project report|stud(?:y|ies)|assessment|supervision|design services|engineering services|transaction advisory|master plan|strategy|policy|survey|expression of interest|reoi|audit|étude|assistance technique|beratung|machbarkeitsstudie'
+WORKS = r'construction|rehabilitation|resurfacing|civil works|road works|maintenance works|supply|purchase|delivery|procurement of goods'
+DATE = re.compile(r'\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|\d{1,2}[\s-]+[A-Za-z]{3,9}\s*-?\s*\d{4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})\b')
+CLOSE = r'(?:submission deadline|bid submission date|closing date|closing time|deadline|due date|last date|date limite|frist)'
+TITLE = r'tender title|bid title|description|subject|notice title|name of work|assignment|procurement title|tender name|title|^notice$'
+REF = r'bid number|tender (?:id|no\.?|number|reference)|reference(?: no\.?| number)?|notice id|bid ref'
 
-HTTP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/json,*/*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-
-TODAY_STR = datetime.now().strftime("%Y-%m-%d")
-DATE_REGEX = re.compile(r"\b\d{1,2}[-/\s](?:[A-Za-z]{3,9}|\d{1,2})[-/\s]\d{2,4}\b")
-
-# Non-transport exclusions
-EXCLUSIONS = [
-    "avocado", "packhouse", "packing line", "grading line", "agro", "agriculture",
-    "fisheries", "fishery", "fish", "livestock", "horticulture", "hotel", "catering",
-    "accommodation", "cleaning", "security guard", "stationery", "medical",
-    "pharmaceutical", "fertilizer", "uniform"
-]
-
-TRANSPORT_KEYWORDS = [
-    "road", "highway", "expressway", "pavement", "bridge", "flyover", "viaduct",
-    "interchange", "tunnel", "transit", "brt", "bus", "transport", "mobility",
-    "rail", "railway", "train", "locomotive", "port", "harbour", "maritime",
-    "jetty", "airport", "runway", "aviation", "traffic", "feeder road", "corridor"
-]
-
-
-def log(portal: str, msg: str) -> None:
-    print(f"[{portal}] {msg}")
-
-
-def check_transport_qualification(title: str, summary: str, is_transport_agency: bool = False) -> tuple[bool, str]:
-    """Inspects text and returns (is_qualified, reason)."""
-    text = f"{title} {summary}".lower()
-
-    for exc in EXCLUSIONS:
-        if exc in text:
-            return False, f"Matched exclusion term '{exc}'"
-
-    if is_transport_agency:
-        return True, "Published by dedicated Transport Authority"
-
-    for kw in TRANSPORT_KEYWORDS:
-        if re.search(rf"\b{re.escape(kw)}\b", text):
-            return True, f"Matched transport keyword '{kw}'"
-
-    return False, "No transport domain keyword matched"
-
-
-def clean_summary_text(raw_text: str, fallback_title: str) -> str:
-    clean = re.sub(r"\s+", " ", raw_text).strip()
-    clean = re.sub(r"(Tender Notice|Advert|Description|Scope of Work|Overview)[:\s]*", "", clean, flags=re.IGNORECASE)
-    if len(clean) > 40:
-        return f"Scope of Assignment: {clean[:340]}..."
-    return f"Scope of Assignment: Transport infrastructure / consulting services for {fallback_title}."
-
-
-def normalise_item(item: Dict) -> Dict:
-    return {h: item.get(h, "") for h in HEADERS}
-
-
-# ---------------------------------------------------------------------------
-# Scrapers
-# ---------------------------------------------------------------------------
-
-async def fetch_african_union(client: httpx.AsyncClient) -> List[Dict]:
-    url = "https://au.int/en/bids"
-    results = []
-    log("African Union", "Connecting...")
+def clean(s): return re.sub(r'\s+', ' ', str(s or '')).strip()
+def txt(el): return clean(el.get_text(' ', strip=True)) if el else ''
+def matches(pattern, s): return sorted(set(re.findall(r'\b(?:'+pattern+r')\b',s,re.I)))
+def date_value(s):
+    hits=DATE.findall(s or '')
+    if not hits: return ''
     try:
-        r = await client.get(url, headers=HTTP_HEADERS, timeout=25)
-        soup = BeautifulSoup(r.text, "html.parser")
-        items = soup.find_all("div", class_=re.compile(r"views-row|item-list"))
-        log("African Union", f"Raw rows found on page: {len(items)}")
+        d=hits[-1]; return parse(d,dayfirst=not bool(re.match(r'^\d{4}-',d)),yearfirst=bool(re.match(r'^\d{4}-',d))).date().isoformat()
+    except (ValueError,OverflowError): return ''
+def labelled(s, pattern):
+    m=re.search(pattern+r'\s*[:–-]?\s*(?:[A-Za-z]+\s+)?('+DATE.pattern+r')',s,re.I)
+    return date_value(m.group(1)) if m else ''
+def link_of(el,base):
+    for a in el.select('a[href]') if el else []:
+        u=urljoin(base,a['href']); p=urlsplit(u)
+        if p.scheme in ('https','http') and not a['href'].startswith('#'): return u
+    return ''
+def field(cells,headers,pattern):
+    return next((cells[i] for i,h in enumerate(headers) if i<len(cells) and re.search(pattern,h,re.I)),None)
+def record(org,region,page,title,summary,link='',ref='',deadline='',prebid='',category=''):
+    title=clean(title); summary=clean(summary)
+    if len(title)<12: return None
+    t=matches(TRANSPORT,title+' '+summary); c=matches(CONSULT,title+' '+summary)
+    # Strong advisory evidence overrides works words in descriptions of consulting assignments.
+    decision='not-transport' if not t else ('consultancy' if c else ('works/goods' if matches(WORKS,title) else 'transport-review'))
+    if re.search(r'\b(contract award|award notice|cancelled|canceled)\b',title+' '+category,re.I): decision='award/cancelled'
+    if not deadline: state='unknown'
+    else: state='expired' if deadline<TODAY.isoformat() else ('due today' if deadline==TODAY.isoformat() else 'future')
+    if not category: category=decision
+    key=hashlib.sha256((org+'|'+(ref or title.casefold())).encode()).hexdigest()[:24]
+    return dict(zip(HEADERS+EXTRA,[TODAY.isoformat(),region,org,ref,title,category,summary[:1500],prebid,deadline,link or page,key,decision,', '.join(t+c),state,page]))
 
-        for item in items:
-            link_tag = item.find("a")
-            if not link_tag or not link_tag.get("href"):
-                continue
-            title = re.sub(r"\s+", " ", link_tag.get_text(strip=True))
-            if len(title) < 10:
-                continue
+def extract(html,org,region,page):
+    soup=BeautifulSoup(html,'html.parser'); rows=[]
+    for table in soup.select('table'):
+        headers=[]
+        for tr in table.select('tr'):
+            cells=tr.find_all(['th','td'],recursive=False)
+            if not cells: continue
+            labels=[txt(c) for c in cells]
+            if tr.find('th') or (not headers and any(re.search(TITLE,h,re.I) for h in labels) and any(re.search(CLOSE+'|'+REF,h,re.I) for h in labels)):
+                headers=labels; continue
+            title_el=field(cells,headers,TITLE)
+            if not title_el: continue
+            title=txt(title_el); full=txt(tr)
+            deadline=date_value(txt(field(cells,headers,CLOSE))) or labelled(full,CLOSE)
+            r=record(org,txt(field(cells,headers,r'^country')) or region,page,title,full,link_of(title_el,page) or link_of(tr,page),txt(field(cells,headers,REF)),deadline,labelled(full,r'pre.bid meeting(?: date)?'),txt(field(cells,headers,r'bid type|notice type|procurement type')))
+            if r: rows.append(r)
+    # Public notice cards and actual title links, not arbitrary layout divs.
+    for el in soup.select('.views-row, article, .tender-item, .procurement-item, .search-result, .notice-item, .tender-card'):
+        if el.find('table'): continue
+        a=el.select_one('h2 a[href], h3 a[href], h4 a[href], a.title[href], a[href*="/tender/"], a[href*="/notice/"], a[href*="/bid/"]')
+        if not a: continue
+        full=txt(el); title=txt(a)
+        if not (matches(TRANSPORT,title) or re.search(r'tender|procurement|expression of interest|consultancy|deadline|bid',full,re.I)): continue
+        r=record(org,region,page,title,full,urljoin(page,a['href']),deadline=labelled(full,CLOSE),prebid=labelled(full,r'pre.bid meeting(?: date)?'))
+        if r: rows.append(r)
+    # Avoid duplicates from overlapping selectors.
+    unique={}
+    for r in rows:
+        k=r['Tender Title'].casefold()
+        if k not in unique or (r['Tender ID'] and not unique[k]['Tender ID']): unique[k]=r
+    nxt=soup.select_one('a[rel="next"], .pager-next a, .pager__item--next a, a.next.page-numbers, li.next a')
+    return list(unique.values()), urljoin(page,nxt['href']) if nxt and nxt.get('href') else ''
 
-            full_text = item.get_text(separator=" ", strip=True)
-            dates = DATE_REGEX.findall(full_text)
-            deadline = dates[0] if dates else "Refer notice"
-
-            link = link_tag["href"]
-            if not link.startswith("http"):
-                link = "https://au.int" + link
-
-            summary = clean_summary_text(full_text, title)
-            ok, reason = check_transport_qualification(title, summary)
-            if ok:
-                log("African Union", f"-> MATCH: {title[:60]}")
-                results.append(normalise_item({
-                    "Date Found": TODAY_STR,
-                    "Country / Region": "Pan-Africa",
-                    "Organisation / Portal": "African Union Commission",
-                    "Tender ID": f"AU-{title[:14]}",
-                    "Tender Title": title,
-                    "Tender Category": "Transport / Infrastructure",
-                    "Summary of Tender": summary,
-                    "Pre-bid Meeting Date": "Refer notice",
-                    "Bid Submission Date": deadline,
-                    "Portal Link": link,
-                }))
-    except Exception as e:
-        log("African Union", f"Notice: {e}")
-    log("African Union", f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_trademark_africa(client: httpx.AsyncClient) -> List[Dict]:
-    url = "https://www.trademarkafrica.com/procurement/"
-    results = []
-    log("TradeMark Africa", "Connecting...")
-    try:
-        r = await client.get(url, headers=HTTP_HEADERS, timeout=25)
-        soup = BeautifulSoup(r.text, "html.parser")
-        cards = soup.find_all(["div", "article"], class_=re.compile(r"procurement|tender|post"))
-        log("TradeMark Africa", f"Raw rows found on page: {len(cards)}")
-
-        for card in cards:
-            a_tag = card.find("a")
-            if not a_tag or not a_tag.get("href"):
-                continue
-            title = re.sub(r"\s+", " ", a_tag.get_text(strip=True))
-            if len(title) < 12:
-                continue
-
-            card_text = card.get_text(separator=" ", strip=True)
-            dates = DATE_REGEX.findall(card_text)
-            deadline = dates[-1] if dates else "Refer notice"
-            link = a_tag["href"]
-
-            summary = clean_summary_text(card_text, title)
-            ok, reason = check_transport_qualification(title, summary)
-            if ok:
-                log("TradeMark Africa", f"-> MATCH: {title[:60]}")
-                results.append(normalise_item({
-                    "Date Found": TODAY_STR,
-                    "Country / Region": "East & Horn of Africa",
-                    "Organisation / Portal": "TradeMark Africa",
-                    "Tender ID": f"TMA-{title[:14]}",
-                    "Tender Title": title,
-                    "Tender Category": "Transport / Logistics",
-                    "Summary of Tender": summary,
-                    "Pre-bid Meeting Date": "Refer notice",
-                    "Bid Submission Date": deadline,
-                    "Portal Link": link,
-                }))
-    except Exception as e:
-        log("TradeMark Africa", f"Notice: {e}")
-    log("TradeMark Africa", f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_kenya_roads(client: httpx.AsyncClient) -> List[Dict]:
-    sources = [
-        ("https://kura.go.ke/cat_doc/tender-notice/", "Kenya Urban Roads Authority (KURA)", "Urban Roads & Transport"),
-        ("https://kenha.co.ke/tenders/", "Kenya National Highways Authority (KeNHA)", "Highways Infrastructure")
-    ]
-    results = []
-    for url, org, cat in sources:
-        log(org, "Connecting...")
+async def fetch(client,url):
+    for attempt in range(3):
         try:
-            r = await client.get(url, headers=HTTP_HEADERS, timeout=25)
-            soup = BeautifulSoup(r.text, "html.parser")
-            rows = soup.find_all("tr")
-            log(org, f"Raw table rows found: {len(rows)}")
+            r=await client.get(url)
+            if r.status_code in (429,502,503,504) and attempt<2:
+                await asyncio.sleep(min(15,int(r.headers.get('Retry-After','2'))) if r.headers.get('Retry-After','2').isdigit() else 3); continue
+            r.raise_for_status(); return r.text,str(r.url)
+        except (httpx.TimeoutException,httpx.TransportError):
+            if attempt==2: raise
+            await asyncio.sleep(2**attempt)
 
-            for row in rows:
-                cells = row.find_all("td")
-                if len(cells) < 2:
-                    continue
-                row_text = row.get_text(separator=" ", strip=True)
-                link_tag = row.find("a")
-                title = cells[1].get_text(strip=True) if len(cells) > 1 else cells[0].get_text(strip=True)
-                if len(title) < 8 or "s.no" in title.lower():
-                    continue
-
-                dates = DATE_REGEX.findall(row_text)
-                deadline = dates[-1] if dates else "Refer notice"
-
-                link = link_tag["href"] if link_tag and link_tag.get("href") else url
-                if not link.startswith("http"):
-                    link = ("https://kura.go.ke" if "kura" in url else "https://kenha.co.ke") + link
-
-                summary = clean_summary_text(row_text, title)
-                ok, reason = check_transport_qualification(title, summary, is_transport_agency=True)
-                if ok:
-                    log(org, f"-> MATCH: {title[:60]}")
-                    results.append(normalise_item({
-                        "Date Found": TODAY_STR,
-                        "Country / Region": "Kenya",
-                        "Organisation / Portal": org,
-                        "Tender ID": f"KE-{title[:12]}",
-                        "Tender Title": title,
-                        "Tender Category": cat,
-                        "Summary of Tender": summary,
-                        "Pre-bid Meeting Date": "Refer document",
-                        "Bid Submission Date": deadline,
-                        "Portal Link": link,
-                    }))
-        except Exception as e:
-            log(org, f"Notice: {e}")
-        log(org, f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_afdb(client: httpx.AsyncClient) -> List[Dict]:
-    url = "https://www.afdb.org/en/projects-and-operations/procurement"
-    results = []
-    log("AfDB", "Connecting...")
-    try:
-        r = await client.get(url, headers=HTTP_HEADERS, timeout=25)
-        soup = BeautifulSoup(r.text, "html.parser")
-        rows = soup.find_all("tr")
-        log("AfDB", f"Raw rows found: {len(rows)}")
-
-        for row in rows:
-            cells = row.find_all("td")
-            if len(cells) < 2:
-                continue
-            a_tag = row.find("a")
-            if not a_tag or not a_tag.get("href"):
-                continue
-            title = re.sub(r"\s+", " ", a_tag.get_text(strip=True))
-            if len(title) < 8:
-                continue
-
-            row_text = row.get_text(separator=" ", strip=True)
-            dates = DATE_REGEX.findall(row_text)
-            deadline = dates[-1] if dates else "Refer notice"
-
-            link = a_tag["href"]
-            if not link.startswith("http"):
-                link = "https://www.afdb.org" + link
-
-            summary = clean_summary_text(row_text, title)
-            ok, reason = check_transport_qualification(title, summary)
-            if ok:
-                log("AfDB", f"-> MATCH: {title[:60]}")
-                results.append(normalise_item({
-                    "Date Found": TODAY_STR,
-                    "Country / Region": "Multilateral / Africa",
-                    "Organisation / Portal": "African Development Bank (AfDB)",
-                    "Tender ID": f"AfDB-{title[:14]}",
-                    "Tender Title": title,
-                    "Tender Category": "Transport / Infrastructure",
-                    "Summary of Tender": summary,
-                    "Pre-bid Meeting Date": "Refer document",
-                    "Bid Submission Date": deadline,
-                    "Portal Link": link,
-                }))
-    except Exception as e:
-        log("AfDB", f"Notice: {e}")
-    log("AfDB", f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_ungm(client: httpx.AsyncClient) -> List[Dict]:
-    url = "https://www.ungm.org/Public/Notice/Search"
-    results = []
-    log("UNGM", "Fetching public notices...")
-    payload = {"PageIndex": 0, "PageSize": 60, "SortField": "DatePublished", "SortAscending": False}
-    try:
-        r = await client.post(url, json=payload, headers={**HTTP_HEADERS, "Content-Type": "application/json"}, timeout=25)
-        data = r.json()
-        items = data.get("Items") or []
-        log("UNGM", f"Raw items received: {len(items)}")
-
-        for item in items:
-            title = (item.get("Title") or "").strip()
-            if not title:
-                continue
-
-            deadline = str(item.get("Deadline") or "")[:10]
-            agency = item.get("UNOrganization") or "UN Agency"
-            desc = (item.get("Description") or item.get("Summary") or "").strip()
-            countries = ", ".join(item.get("BeneficiaryCountries") or []) or "International / Africa"
-
-            summary = clean_summary_text(desc if desc else title, title)
-            ok, reason = check_transport_qualification(title, summary)
-            if ok:
-                log("UNGM", f"-> MATCH: {title[:60]}")
-                notice_id = str(item.get("Id") or "")
-                results.append(normalise_item({
-                    "Date Found": TODAY_STR,
-                    "Country / Region": countries,
-                    "Organisation / Portal": f"UNGM - {agency}",
-                    "Tender ID": f"UNGM-{notice_id}",
-                    "Tender Title": title,
-                    "Tender Category": item.get("TypeName") or "Transport / Advisory",
-                    "Summary of Tender": summary,
-                    "Pre-bid Meeting Date": "Refer notice",
-                    "Bid Submission Date": deadline or "Refer notice",
-                    "Portal Link": f"https://www.ungm.org/Public/Notice/{notice_id}" if notice_id else "https://www.ungm.org",
-                }))
-    except Exception as e:
-        log("UNGM", f"Notice: {e}")
-    log("UNGM", f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_adb(client: httpx.AsyncClient) -> List[Dict]:
-    url = "https://www.adb.org/projects/tenders"
-    results = []
-    log("ADB", "Connecting...")
-    try:
-        r = await client.get(url, headers=HTTP_HEADERS, timeout=25)
-        soup = BeautifulSoup(r.text, "html.parser")
-        items = soup.find_all(["div", "li"], class_=re.compile(r"item|views-row|search-result"))
-        log("ADB", f"Raw tender blocks found: {len(items)}")
-
-        for item in items:
-            a_tag = item.find("a")
-            if not a_tag or not a_tag.get("href"):
-                continue
-            title = re.sub(r"\s+", " ", a_tag.get_text(strip=True))
-            if len(title) < 10:
-                continue
-
-            item_text = item.get_text(separator=" ", strip=True)
-            dates = DATE_REGEX.findall(item_text)
-            deadline = dates[-1] if dates else "Refer notice"
-
-            link = a_tag["href"]
-            if not link.startswith("http"):
-                link = "https://www.adb.org" + link
-
-            summary = clean_summary_text(item_text, title)
-            ok, reason = check_transport_qualification(title, summary)
-            if ok:
-                log("ADB", f"-> MATCH: {title[:60]}")
-                results.append(normalise_item({
-                    "Date Found": TODAY_STR,
-                    "Country / Region": "Asia-Pacific",
-                    "Organisation / Portal": "Asian Development Bank (ADB)",
-                    "Tender ID": f"ADB-{title[:12]}",
-                    "Tender Title": title,
-                    "Tender Category": "Transport / Infrastructure",
-                    "Summary of Tender": summary,
-                    "Pre-bid Meeting Date": "Refer CSRN portal",
-                    "Bid Submission Date": deadline,
-                    "Portal Link": link,
-                }))
-    except Exception as e:
-        log("ADB", f"Notice: {e}")
-    log("ADB", f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_giz_kfw(client: httpx.AsyncClient) -> List[Dict]:
-    url = "https://ausschreibungen.giz.de/buyer/ausschreibungen.html"
-    results = []
-    log("GIZ / KfW", "Connecting...")
-    try:
-        r = await client.get(url, headers=HTTP_HEADERS, timeout=20)
-        soup = BeautifulSoup(r.text, "html.parser")
-        rows = soup.find_all(["tr", "div"], class_=re.compile(r"project|tender|row"))
-        log("GIZ / KfW", f"Raw rows found: {len(rows)}")
-
-        for item in rows:
-            row_text = item.get_text(separator=" ", strip=True)
-            a_tag = item.find("a")
-            title = a_tag.get_text(strip=True) if a_tag else ""
-            if len(title) < 10:
-                continue
-
-            dates = DATE_REGEX.findall(row_text)
-            deadline = dates[-1] if dates else "Refer notice"
-
-            link = a_tag["href"] if a_tag and a_tag.get("href") else url
-            if not link.startswith("http"):
-                link = "https://ausschreibungen.giz.de" + link
-
-            summary = clean_summary_text(row_text, title)
-            ok, reason = check_transport_qualification(title, summary)
-            if ok:
-                log("GIZ / KfW", f"-> MATCH: {title[:60]}")
-                results.append(normalise_item({
-                    "Date Found": TODAY_STR,
-                    "Country / Region": "Global / South Asia",
-                    "Organisation / Portal": "GIZ International Services",
-                    "Tender ID": f"GIZ-{title[:12]}",
-                    "Tender Title": title,
-                    "Tender Category": "Sustainable Transport",
-                    "Summary of Tender": summary,
-                    "Pre-bid Meeting Date": "Refer document",
-                    "Bid Submission Date": deadline,
-                    "Portal Link": link,
-                }))
-    except Exception as e:
-        log("GIZ / KfW", f"Notice: {e}")
-    log("GIZ / KfW", f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-async def fetch_south_asia_and_islands(client: httpx.AsyncClient) -> List[Dict]:
-    portals = [
-        ("https://eproc.publicprocurement.govmu.org", "Mauritius", "Mauritius e-Procurement"),
-        ("https://bolpatra.gov.np/egp/", "Nepal", "Nepal PPMO"),
-        ("https://www.egp.gov.bt", "Bhutan", "Bhutan e-GP"),
-        ("https://promise.lk", "Sri Lanka", "Sri Lanka PROMISE"),
-    ]
-    results = []
-    for url, country, org in portals:
-        log(org, f"Connecting to {country} portal...")
+async def browser_html(url):
+    from playwright.async_api import async_playwright
+    async with async_playwright() as p:
+        browser=await p.chromium.launch(headless=True)
         try:
-            r = await client.get(url, headers=HTTP_HEADERS, timeout=20)
-            soup = BeautifulSoup(r.text, "html.parser")
-            rows = soup.find_all(["tr", "div"], class_=re.compile(r"row|tender|item"))
-            log(org, f"Raw rows found: {len(rows)}")
+            page=await browser.new_page(); response=await page.goto(url,wait_until='domcontentloaded',timeout=35000)
+            if response and response.status>=400: raise RuntimeError(f'Browser HTTP {response.status}')
+            try: await page.wait_for_selector('table td, .views-row, article, .notice-item',timeout=12000)
+            except Exception: pass
+            return await page.content(),page.url
+        finally: await browser.close()
 
-            for row in rows:
-                row_text = row.get_text(separator=" ", strip=True)
-                a_tag = row.find("a")
-                title = a_tag.get_text(strip=True) if a_tag else ""
-                if len(title) < 10:
-                    continue
+def blocked(html):
+    s=BeautifulSoup(html,'html.parser'); title=txt(s.title).lower()
+    return bool(re.search(r'access denied|just a moment|verify you are human|request blocked|attention required',title))
 
-                dates = DATE_REGEX.findall(row_text)
-                deadline = dates[-1] if dates else "Refer notice"
-
-                link = a_tag["href"] if a_tag and a_tag.get("href") else url
-                if not link.startswith("http"):
-                    link = url.rstrip("/") + "/" + link.lstrip("/")
-
-                summary = clean_summary_text(row_text, title)
-                ok, reason = check_transport_qualification(title, summary)
-                if ok:
-                    log(org, f"-> MATCH: {title[:60]}")
-                    results.append(normalise_item({
-                        "Date Found": TODAY_STR,
-                        "Country / Region": country,
-                        "Organisation / Portal": org,
-                        "Tender ID": f"{country[:2].upper()}-{title[:12]}",
-                        "Tender Title": title,
-                        "Tender Category": "Transport Infrastructure",
-                        "Summary of Tender": summary,
-                        "Pre-bid Meeting Date": "Refer document",
-                        "Bid Submission Date": deadline,
-                        "Portal Link": link,
-                    }))
-        except Exception as e:
-            log(org, f"Notice: {e}")
-        log(org, f"Retrieved {len(results)} qualifying notices.")
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Sync Engine
-# ---------------------------------------------------------------------------
-
-def sync_records(tenders: List[Dict]) -> None:
-    print("\n" + "=" * 65)
-    print(f" TOTAL QUALIFYING NOTICES DISCOVERED: {len(tenders)}")
-    print("=" * 65)
-
-    if not tenders:
-        print("[Sync Engine] No qualifying notices found across portals.")
-        return
-
-    df = pd.DataFrame(tenders)
-    df.drop_duplicates(subset=["Tender ID"], inplace=True)
-
-    creds_json = os.environ.get("GCP_CREDENTIALS")
-    if creds_json:
+async def scan(client,source,sem):
+    org,region,url=source; found=[]; seen=set(); error=''; method='http'; pages=0; status='no candidates / parser review'
+    async with sem:
         try:
-            import gspread
-            from google.oauth2.service_account import Credentials
+            while url and url not in seen and pages<int(os.getenv('MAX_PAGES','5')):
+                seen.add(url); html,actual=await fetch(client,url)
+                if blocked(html): raise RuntimeError('Access challenge; manual review required')
+                rows,nxt=extract(html,org,region,actual)
+                if not rows and pages==0 and os.getenv('USE_BROWSER','1')=='1':
+                    method='http + browser'; html,actual=await browser_html(url)
+                    if blocked(html): raise RuntimeError('Access challenge; manual review required')
+                    rows,nxt=extract(html,org,region,actual)
+                slug=re.sub(r'[^a-z0-9]+','_',org.lower()).strip('_')
+                (OUT/f'debug_{slug}_{pages+1}.html').write_text(html,encoding='utf-8')
+                found.extend(rows); pages+=1
+                url=nxt if nxt and urlsplit(nxt).netloc==urlsplit(actual).netloc else ''
+                if not rows: break
+                await asyncio.sleep(0.7)
+            status='parsed' if found else 'no candidates / parser review'
+            if url and pages>=int(os.getenv('MAX_PAGES','5')): status='parsed / page limit reached'
+        except Exception as exc:
+            status='partial / error' if found else 'error / manual review'; error=f'{type(exc).__name__}: {exc}'[:500]
+    print(f'[{org}] {status}; {len(found)} candidates; {error}',flush=True)
+    return found,{'Portal':org,'URL':source[2],'Status':status,'Method':method,'Pages':pages,'Candidates':len(found),'Relevant':sum(r['Decision']=='consultancy' for r in found),'Error':error}
 
-            creds_dict = json.loads(creds_json)
-            scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
-            creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
-            gc = gspread.authorize(creds)
+def sync(rows):
+    if not os.getenv('GCP_CREDENTIALS'): return 'Not configured'
+    import gspread
+    from google.oauth2.service_account import Credentials
+    creds=Credentials.from_service_account_info(json.loads(os.environ['GCP_CREDENTIALS']),scopes=['https://www.googleapis.com/auth/spreadsheets','https://www.googleapis.com/auth/drive'])
+    gc=gspread.authorize(creds); book=gc.open_by_key(os.environ['SHEET_ID']) if os.getenv('SHEET_ID') else gc.open('Tender Tracker')
+    name=os.getenv('WORKSHEET_NAME','Africa')
+    try: sh=book.worksheet(name)
+    except gspread.WorksheetNotFound: sh=book.add_worksheet(title=name,rows=1000,cols=20)
+    old=sh.get_all_values(); existing={}
+    if old and old[0][:10]!=HEADERS: raise ValueError('Existing sheet headings differ; no changes made')
+    if not old: sh.append_row(HEADERS,value_input_option='RAW')
+    for i,row in enumerate(old[1:],2):
+        if len(row)>=10: existing[(row[2],row[3] or clean(row[4]).casefold())]= (i,row)
+    updates=[]; additions=[]
+    for r in rows:
+        k=(r[HEADERS[2]],r[HEADERS[3]] or r[HEADERS[4]].casefold()); values=[r[h] for h in HEADERS]
+        if k in existing:
+            i,prev=existing[k]; values[0]=prev[0] or values[0]; updates.append({'range':f'A{i}:J{i}','values':[values]})
+        else: additions.append(values)
+    if updates: sh.batch_update(updates,value_input_option='RAW')
+    if additions: sh.append_rows(additions,value_input_option='RAW')
+    return f'{len(additions)} appended; {len(updates)} updated'
 
-            spreadsheet = gc.open(SHEET_NAME)
-            try:
-                sh = spreadsheet.worksheet(WORKSHEET_NAME)
-            except gspread.exceptions.WorksheetNotFound:
-                sh = spreadsheet.add_worksheet(title=WORKSHEET_NAME, rows="1000", cols="20")
-
-            rows = sh.get_all_values()
-            if len(rows) == 0:
-                sh.append_row(HEADERS)
-                existing_ids = set()
-            else:
-                existing_ids = {r[3].strip() for r in rows[1:] if len(r) > 3}
-
-            new_entries = []
-            for item in df.to_dict(orient="records"):
-                if item["Tender ID"] not in existing_ids:
-                    existing_ids.add(item["Tender ID"])
-                    new_entries.append([item[h] for h in HEADERS])
-
-            if new_entries:
-                sh.append_rows(new_entries)
-                print(f"[Google Sheets] Appended {len(new_entries)} new tenders into tab '{WORKSHEET_NAME}'!")
-            else:
-                print(f"[Google Sheets] Tab '{WORKSHEET_NAME}' already contains all discovered tenders.")
-        except Exception as e:
-            print(f"[Google Sheets Error] {e}")
-
-    out_csv = OUTPUT_DIR / f"transport_tenders_{TODAY_STR}.csv"
-    df.to_csv(out_csv, index=False, encoding="utf-8-sig")
-    print(f"[CSV Backup] Saved copy to {out_csv}")
-
+def frame(rows,cols):
+    # Neutralize spreadsheet formula injection from untrusted notice text.
+    return pd.DataFrame([{k:("'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v) for k,v in r.items()} for r in rows],columns=cols)
 
 async def main():
-    print("=" * 65)
-    print(" STARTING DIAGNOSTIC TRANSPORT TENDER TRACKER")
-    print("=" * 65)
+    OUT.mkdir(exist_ok=True); sem=asyncio.Semaphore(3)
+    async with httpx.AsyncClient(follow_redirects=True,timeout=30,headers={'User-Agent':'TenderTracker/2.0 (public procurement research)','Accept':'text/html,application/xhtml+xml'}) as client:
+        results=await asyncio.gather(*(scan(client,s,sem) for s in SOURCES))
+    all_rows=list({r['Internal Key']:r for rows,_ in results for r in rows}.values()); statuses=[s for _,s in results]
+    active=[r for r in all_rows if r['Decision']=='consultancy' and r['Deadline Status'] in ('future','due today')]
+    review=[r for r in all_rows if r['Decision'] in ('consultancy','transport-review') and r['Deadline Status']!='expired' and r not in active]
+    try: outcome=sync(active)
+    except Exception as e: outcome=f'Error: {type(e).__name__}: {e}'[:500]
+    statuses.append({'Portal':'Google Sheets','Status':outcome})
+    cols=HEADERS+EXTRA
+    frame(active,HEADERS).to_csv(OUT/'active_tenders.csv',index=False,encoding='utf-8-sig')
+    with pd.ExcelWriter(OUT/'tender_report.xlsx',engine='openpyxl') as writer:
+        for name,rows,fields in [('Active Consultancy',active,cols),('Review Required',review,cols),('All Candidates',all_rows,cols),('Portal Status',statuses,['Portal','URL','Status','Method','Pages','Candidates','Relevant','Error'])]:
+            frame(rows,fields).to_excel(writer,sheet_name=name,index=False)
+            ws=writer.sheets[name]; ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+            for col in ws.columns:
+                ws.column_dimensions[col[0].column_letter].width=min(65,max(15,len(str(col[0].value))+3))
+    print(f'Active={len(active)}, review={len(review)}, candidates={len(all_rows)}; Sheets: {outcome}')
+    if not any(s['Candidates'] for _,s in results): raise SystemExit('No portal candidates parsed; inspect diagnostic artifact.')
+    if outcome.startswith('Error:'): raise SystemExit('Google Sheets sync failed; local report saved.')
 
-    all_notices = []
-    async with httpx.AsyncClient(follow_redirects=True, verify=False) as client:
-        tasks = [
-            fetch_african_union(client),
-            fetch_trademark_africa(client),
-            fetch_kenya_roads(client),
-            fetch_afdb(client),
-            fetch_ungm(client),
-            fetch_adb(client),
-            fetch_giz_kfw(client),
-            fetch_south_asia_and_islands(client),
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for res in results:
-            if isinstance(res, list):
-                all_notices.extend(res)
-
-    sync_records(all_notices)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+if __name__=='__main__': asyncio.run(main())
