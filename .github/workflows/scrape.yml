@@ -1,31 +1,62 @@
+
 name: Africa Tender Tracker
+
 on:
-  workflow_dispatch:
   schedule:
     - cron: '30 2 * * *'
+  workflow_dispatch:
+
 permissions:
   contents: read
-concurrency:
-  group: africa-tender-tracker
-  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - run: python -m playwright install --with-deps chromium
-      - run: python scraper.py
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install openpyxl playwright python-dateutil
+          python -m playwright install --with-deps chromium
+
+      - name: Create output folder
+        run: mkdir -p output
+
+      - name: Validate Python code
+        run: python -m py_compile scraper.py
+
+      - name: Run tender scraper
+        shell: bash
         env:
           GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
-      - uses: actions/upload-artifact@v4
+        run: |
+          set -o pipefail
+          python -u scraper.py 2>&1 | tee output/scraper_log.txt
+
+      - name: Check generated files
         if: always()
+        run: |
+          pwd
+          ls -lah
+          ls -lah output/
+
+      - name: Upload tender report
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: tender-report-${{ github.run_id }}
           path: output/
+          if-no-files-found: error
           retention-days: 30
