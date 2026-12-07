@@ -1,1 +1,12 @@
-# Africa-Tender-Tracker
+Africa Tender Tracker v2
+Replace scraper.py and requirements.txt in your existing repository. Replace the existing scheduled workflow with .github/workflows/scrape.yml (avoid duplicate workflows). The workflow runs daily at 08:00 IST and can be manually triggered under Actions > Africa Tender Tracker > Run workflow. Download the report ZIP from the run's Artifacts section; files are not automatically downloaded to your laptop. Artifacts expire after 30 days.
+Google Sheets
+Keep your existing GCP_CREDENTIALS repository secret. Optionally add SHEET_ID (the ID from the spreadsheet URL). Share the spreadsheet with the service-account email as Editor. The default spreadsheet is Tender Tracker, worksheet Africa; the ten original headings are preserved. Only consultancy candidates with known non-expired deadlines are synced; existing matching references or titles are updated. Older artificial IDs may cause duplicates; review those manually. The sheet is a cumulative tracker, not a live-only view; old rows are not deleted. No credentials are required to generate an Excel report.
+Output
+- output/tender_report.xlsx: Active Consultancy, Review Required, All Candidates, Portal Status.
+- output/active_tenders.csv: original ten-column layout.
+- output/debug_*.html: public listing snapshots for diagnosis. Use a private repository if snapshots are sensitive.
+Local run
+Python 3.11+; run pip install -r requirements.txt, python -m playwright install chromium, then python scraper.py. Set USE_BROWSER=0 to disable browser fallback or MAX_PAGES to adjust the default five pages per source.
+Limitations
+All 12 original sources are retained, plus World Bank and an ADB consulting listing candidate. The GIZ source is not KfW. The African Union table structure was checked against the public listing; other adapters use conservative generic table/card parsing and need live validation. UNGM public JavaScript search and other interactive portals may need dedicated adapters. No CAPTCHA bypass, authenticated procurement access, document PDF extraction, translation, or email delivery. Unknown deadlines go into review; dates are compared at day granularity, not precise local closing time. The report's active classification is not a guarantee of eligibility or live availability. Page caps, parsing errors and empty candidate results are reported; no candidates across all sources results in a failed workflow with diagnostic artifacts. A public page returning rows does not establish complete coverage.
