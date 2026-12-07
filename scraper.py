@@ -8,6 +8,7 @@ import httpx
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 import pandas as pd
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 OUT = Path('output')
 TODAY = datetime.now(ZoneInfo('Asia/Kolkata')).date()
@@ -37,7 +38,7 @@ CLOSE = r'(?:submission deadline|bid submission date|closing date|closing time|d
 TITLE = r'tender title|bid title|description|subject|notice title|name of work|assignment|procurement title|tender name|title|^notice$'
 REF = r'bid number|tender (?:id|no\.?|number|reference)|reference(?: no\.?| number)?|notice id|bid ref'
 
-def clean(s): return re.sub(r'\s+', ' ', str(s or '')).strip()
+def clean(s): return re.sub(r'\s+', ' ', ILLEGAL_CHARACTERS_RE.sub('', str(s or ''))).strip()
 def txt(el): return clean(el.get_text(' ', strip=True)) if el else ''
 def matches(pattern, s): return sorted(set(re.findall(r'\b(?:'+pattern+r')\b',s,re.I)))
 def date_value(s):
@@ -178,20 +179,27 @@ def sync(rows):
     if additions: sh.append_rows(additions,value_input_option='RAW')
     return f'{len(additions)} appended; {len(updates)} updated'
 
-def frame(rows,cols):
+def excel_safe(value):
+    if not isinstance(value, str):
+        return value
+    value = ILLEGAL_CHARACTERS_RE.sub('', value)
     # Neutralize spreadsheet formula injection from untrusted notice text.
-    return pd.DataFrame([{k:("'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v) for k,v in r.items()} for r in rows],columns=cols)
+    if value.lstrip().startswith(('=', '+', '-', '@')):
+        value = "'" + value
+    return value[:32767]
+
+def frame(rows,cols):
+    return pd.DataFrame([{k:excel_safe(v) for k,v in r.items()} for r in rows],columns=cols)
 
 async def main():
+    print('Africa Tender Tracker V2.1 — Excel character fix', flush=True)
     OUT.mkdir(exist_ok=True); sem=asyncio.Semaphore(3)
     async with httpx.AsyncClient(follow_redirects=True,timeout=30,headers={'User-Agent':'TenderTracker/2.0 (public procurement research)','Accept':'text/html,application/xhtml+xml'}) as client:
         results=await asyncio.gather(*(scan(client,s,sem) for s in SOURCES))
     all_rows=list({r['Internal Key']:r for rows,_ in results for r in rows}.values()); statuses=[s for _,s in results]
     active=[r for r in all_rows if r['Decision']=='consultancy' and r['Deadline Status'] in ('future','due today')]
     review=[r for r in all_rows if r['Decision'] in ('consultancy','transport-review') and r['Deadline Status']!='expired' and r not in active]
-    try: outcome=sync(active)
-    except Exception as e: outcome=f'Error: {type(e).__name__}: {e}'[:500]
-    statuses.append({'Portal':'Google Sheets','Status':outcome})
+    statuses.append({'Portal':'Google Sheets','Status':'Pending'})
     cols=HEADERS+EXTRA
     frame(active,HEADERS).to_csv(OUT/'active_tenders.csv',index=False,encoding='utf-8-sig')
     with pd.ExcelWriter(OUT/'tender_report.xlsx',engine='openpyxl') as writer:
@@ -200,6 +208,14 @@ async def main():
             ws=writer.sheets[name]; ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
             for col in ws.columns:
                 ws.column_dimensions[col[0].column_letter].width=min(65,max(15,len(str(col[0].value))+3))
+    try: outcome=sync(active)
+    except Exception as e: outcome=f'Error: {type(e).__name__}: {e}'[:500]
+    statuses[-1]['Status']=outcome
+    with pd.ExcelWriter(OUT/'tender_report.xlsx',engine='openpyxl',mode='a',if_sheet_exists='replace') as writer:
+        frame(statuses,['Portal','URL','Status','Method','Pages','Candidates','Relevant','Error']).to_excel(writer,sheet_name='Portal Status',index=False)
+        ws=writer.sheets['Portal Status']; ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+        for col in ws.columns:
+            ws.column_dimensions[col[0].column_letter].width=min(65,max(15,len(str(col[0].value))+3))
     print(f'Active={len(active)}, review={len(review)}, candidates={len(all_rows)}; Sheets: {outcome}')
     if not any(s['Candidates'] for _,s in results): raise SystemExit('No portal candidates parsed; inspect diagnostic artifact.')
     if outcome.startswith('Error:'): raise SystemExit('Google Sheets sync failed; local report saved.')
